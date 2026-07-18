@@ -18,6 +18,7 @@
 #include <glim/mapping/sub_map.hpp>
 #include <glim/util/extension_module.hpp>
 #include <glim/util/extension_module_ros2.hpp>
+#include <glim_ros/external_map_odom_smoother.hpp>
 
 namespace spdlog {
 class logger;
@@ -36,11 +37,13 @@ public:
   ~RvizViewer();
 
   virtual std::vector<GenericTopicSubscription::Ptr> create_subscriptions(rclcpp::Node& node) override;
+  virtual void at_exit(const std::string& dump_path) override;
 
 private:
   void set_callbacks();
   void odometry_new_frame(const EstimationFrame::ConstPtr& new_frame, bool corrected);
   void globalmap_on_update_submaps(const std::vector<SubMap::Ptr>& submaps);
+  void external_map_odom_update(double stamp, const Eigen::Isometry3d& T_map_odom, bool reset);
   void invoke(const std::function<void()>& task);
 
   void spin_once();
@@ -91,6 +94,9 @@ private:
 
   std::mutex trajectory_mutex;
   std::unique_ptr<TrajectoryManager> trajectory;
+  ExternalMapOdomSmoother external_map_odom_smoother;
+  std::vector<std::pair<double, Eigen::Isometry3d>,
+    Eigen::aligned_allocator<std::pair<double, Eigen::Isometry3d>>> external_lidar_trajectory;
 
   std::vector<gtsam_points::PointCloud::ConstPtr> submaps;
 

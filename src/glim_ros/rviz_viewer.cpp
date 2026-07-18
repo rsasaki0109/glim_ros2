@@ -1,5 +1,8 @@
 #include <glim_ros/rviz_viewer.hpp>
 
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <mutex>
 #include <spdlog/spdlog.h>
 #include <rclcpp/clock.hpp>
@@ -15,7 +18,8 @@
 
 namespace glim {
 
-RvizViewer::RvizViewer() : logger(create_module_logger("rviz")) {
+RvizViewer::RvizViewer()
+: external_map_odom_smoother(2.0), logger(create_module_logger("rviz")) {
   const Config config(GlobalConfig::get_config_path("config_ros"));
 
   imu_frame_id = config.param<std::string>("glim_ros", "imu_frame_id", "");
@@ -29,6 +33,8 @@ RvizViewer::RvizViewer() : logger(create_module_logger("rviz")) {
   map_frame_id = config.param<std::string>("glim_ros", "map_frame_id", "map");
   publish_imu2lidar = config.param<bool>("glim_ros", "publish_imu2lidar", true);
   tf_time_offset = config.param<double>("glim_ros", "tf_time_offset", 1e-6);
+  external_map_odom_smoother = ExternalMapOdomSmoother(
+    config.param<double>("glim_ros", "external_map_odom_time_constant", 2.0));
 
   last_globalmap_pub_time = rclcpp::Clock(rcl_clock_type_t::RCL_ROS_TIME).now();
   trajectory.reset(new TrajectoryManager);
@@ -53,6 +59,28 @@ RvizViewer::RvizViewer() : logger(create_module_logger("rviz")) {
 RvizViewer::~RvizViewer() {
   kill_switch = true;
   thread.join();
+}
+
+void RvizViewer::at_exit(const std::string& dump_path) {
+  std::lock_guard<std::mutex> lock(trajectory_mutex);
+  if (external_lidar_trajectory.empty()) {
+    return;
+  }
+
+  std::filesystem::create_directories(dump_path);
+  const auto output_path = std::filesystem::path(dump_path) / "external_map_odom_lidar.txt";
+  std::ofstream stream(output_path);
+  stream << std::setprecision(15);
+  for (const auto& [stamp, pose] : external_lidar_trajectory) {
+    const Eigen::Quaterniond quat(pose.linear());
+    stream << stamp << ' '
+           << pose.translation().x() << ' '
+           << pose.translation().y() << ' '
+           << pose.translation().z() << ' '
+           << quat.x() << ' ' << quat.y() << ' ' << quat.z() << ' ' << quat.w() << '\n';
+  }
+  logger->info("saved {} external map-to-odom LiDAR poses to {}",
+    external_lidar_trajectory.size(), output_path.string());
 }
 
 std::vector<GenericTopicSubscription::Ptr> RvizViewer::create_subscriptions(rclcpp::Node& node) {
@@ -107,6 +135,7 @@ void RvizViewer::set_callbacks() {
   OdometryEstimationCallbacks::on_new_frame.add([this](const EstimationFrame::ConstPtr& new_frame) { odometry_new_frame(new_frame, false); });
   OdometryEstimationCallbacks::on_update_new_frame.add([this](const EstimationFrame::ConstPtr& new_frame) { odometry_new_frame(new_frame, true); });
   GlobalMappingCallbacks::on_update_submaps.add(std::bind(&RvizViewer::globalmap_on_update_submaps, this, _1));
+  GlobalMappingCallbacks::on_external_map_odom_update.add(std::bind(&RvizViewer::external_map_odom_update, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3));
 }
 
 void RvizViewer::odometry_new_frame(const EstimationFrame::ConstPtr& new_frame, bool corrected) {
@@ -172,11 +201,44 @@ void RvizViewer::odometry_new_frame(const EstimationFrame::ConstPtr& new_frame, 
     // Transform the odometry frame to the global optimization-based world frame
     std::lock_guard<std::mutex> lock(trajectory_mutex);
     trajectory->add_odom(new_frame->stamp, new_frame->T_world_imu, 1);
-    T_world_odom = trajectory->get_T_world_odom();
+    if (external_map_odom_smoother.active()) {
+      T_world_odom = !corrected ?
+        external_map_odom_smoother.advance(new_frame->stamp) :
+        external_map_odom_smoother.current();
+    } else {
+      T_world_odom = trajectory->get_T_world_odom();
+    }
     quat_world_odom = Eigen::Quaterniond(T_world_odom.linear());
 
-    T_world_imu = trajectory->odom2world(T_odom_imu);
+    T_world_imu = external_map_odom_smoother.active() ?
+      T_world_odom * T_odom_imu : trajectory->odom2world(T_odom_imu);
     quat_world_imu = Eigen::Quaterniond(T_world_imu.linear());
+
+    if (!corrected && external_map_odom_smoother.active()) {
+      const auto record_pose = [this, &T_imu_lidar](double pose_stamp, const Eigen::Isometry3d& T_odom_imu_sample) {
+        const Eigen::Isometry3d T_map_lidar =
+          external_map_odom_smoother.advance(pose_stamp) * T_odom_imu_sample * T_imu_lidar;
+        if (!external_lidar_trajectory.empty() &&
+            std::abs(external_lidar_trajectory.back().first - pose_stamp) < 1.0e-9) {
+          external_lidar_trajectory.back().second = T_map_lidar;
+        } else {
+          external_lidar_trajectory.emplace_back(pose_stamp, T_map_lidar);
+        }
+      };
+
+      if (new_frame->imu_rate_trajectory.cols() > 0) {
+        for (int i = 0; i < new_frame->imu_rate_trajectory.cols(); ++i) {
+          const Eigen::Matrix<double, 8, 1> sample = new_frame->imu_rate_trajectory.col(i);
+          Eigen::Isometry3d T_odom_imu_sample = Eigen::Isometry3d::Identity();
+          T_odom_imu_sample.translation() = sample.segment<3>(1);
+          T_odom_imu_sample.linear() = Eigen::Quaterniond(
+            sample(7), sample(4), sample(5), sample(6)).toRotationMatrix();
+          record_pose(sample(0), T_odom_imu_sample);
+        }
+      } else {
+        record_pose(new_frame->stamp, T_odom_imu);
+      }
+    }
   }
 
   // Publish transforms
@@ -468,6 +530,22 @@ void RvizViewer::odometry_new_frame(const EstimationFrame::ConstPtr& new_frame, 
 
     logger->debug("published aligned_points (stamp={} num_points={})", new_frame->stamp, frame.size());
   }
+}
+
+void RvizViewer::external_map_odom_update(double stamp, const Eigen::Isometry3d& T_map_odom, bool reset) {
+  std::lock_guard<std::mutex> lock(trajectory_mutex);
+
+  if (reset || !external_map_odom_smoother.active()) {
+    external_map_odom_smoother.reset(stamp, T_map_odom);
+    logger->info("Activated external map-to-odom correction (stamp={:.6f})", stamp);
+    return;
+  }
+
+  // The initial map orientation defines the map frame. Later localization
+  // observations only move the translation target, avoiding yaw-induced pose
+  // regressions while preserving GLIM's continuous odometry.
+  external_map_odom_smoother.set_target(stamp, T_map_odom);
+  logger->debug("Updated external map-to-odom target (stamp={:.6f})", stamp);
 }
 
 void RvizViewer::globalmap_on_update_submaps(const std::vector<SubMap::Ptr>& submaps) {
