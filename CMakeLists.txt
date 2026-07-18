@@ -55,6 +55,22 @@ ament_auto_add_library(rviz_viewer SHARED
   src/glim_ros/rviz_viewer.cpp
 )
 
+if(BUILD_TESTING)
+  add_executable(test_external_map_odom_smoother
+    test/test_external_map_odom_smoother.cpp
+  )
+  target_include_directories(test_external_map_odom_smoother PRIVATE
+    include
+  )
+  target_link_libraries(test_external_map_odom_smoother
+    glim::glim
+  )
+  add_test(
+    NAME external_map_odom_smoother
+    COMMAND test_external_map_odom_smoother
+  )
+endif()
+
 ### glim_rosnode ###
 ament_auto_add_executable(glim_rosnode
   src/glim_rosnode.cpp
