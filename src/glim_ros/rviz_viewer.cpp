@@ -63,15 +63,15 @@ RvizViewer::~RvizViewer() {
 
 void RvizViewer::at_exit(const std::string& dump_path) {
   std::lock_guard<std::mutex> lock(trajectory_mutex);
-  if (external_lidar_trajectory.empty()) {
+  if (external_map_odom_trajectory.empty()) {
     return;
   }
 
   std::filesystem::create_directories(dump_path);
-  const auto output_path = std::filesystem::path(dump_path) / "external_map_odom_lidar.txt";
+  const auto output_path = std::filesystem::path(dump_path) / "external_map_odom.txt";
   std::ofstream stream(output_path);
   stream << std::setprecision(15);
-  for (const auto& [stamp, pose] : external_lidar_trajectory) {
+  for (const auto& [stamp, pose] : external_map_odom_trajectory) {
     const Eigen::Quaterniond quat(pose.linear());
     stream << stamp << ' '
            << pose.translation().x() << ' '
@@ -79,8 +79,8 @@ void RvizViewer::at_exit(const std::string& dump_path) {
            << pose.translation().z() << ' '
            << quat.x() << ' ' << quat.y() << ' ' << quat.z() << ' ' << quat.w() << '\n';
   }
-  logger->info("saved {} external map-to-odom LiDAR poses to {}",
-    external_lidar_trajectory.size(), output_path.string());
+  logger->info("saved {} external map-to-odom transforms to {}",
+    external_map_odom_trajectory.size(), output_path.string());
 }
 
 std::vector<GenericTopicSubscription::Ptr> RvizViewer::create_subscriptions(rclcpp::Node& node) {
@@ -215,28 +215,11 @@ void RvizViewer::odometry_new_frame(const EstimationFrame::ConstPtr& new_frame, 
     quat_world_imu = Eigen::Quaterniond(T_world_imu.linear());
 
     if (!corrected && external_map_odom_smoother.active()) {
-      const auto record_pose = [this, &T_imu_lidar](double pose_stamp, const Eigen::Isometry3d& T_odom_imu_sample) {
-        const Eigen::Isometry3d T_map_lidar =
-          external_map_odom_smoother.advance(pose_stamp) * T_odom_imu_sample * T_imu_lidar;
-        if (!external_lidar_trajectory.empty() &&
-            std::abs(external_lidar_trajectory.back().first - pose_stamp) < 1.0e-9) {
-          external_lidar_trajectory.back().second = T_map_lidar;
-        } else {
-          external_lidar_trajectory.emplace_back(pose_stamp, T_map_lidar);
-        }
-      };
-
-      if (new_frame->imu_rate_trajectory.cols() > 0) {
-        for (int i = 0; i < new_frame->imu_rate_trajectory.cols(); ++i) {
-          const Eigen::Matrix<double, 8, 1> sample = new_frame->imu_rate_trajectory.col(i);
-          Eigen::Isometry3d T_odom_imu_sample = Eigen::Isometry3d::Identity();
-          T_odom_imu_sample.translation() = sample.segment<3>(1);
-          T_odom_imu_sample.linear() = Eigen::Quaterniond(
-            sample(7), sample(4), sample(5), sample(6)).toRotationMatrix();
-          record_pose(sample(0), T_odom_imu_sample);
-        }
+      if (!external_map_odom_trajectory.empty() &&
+          std::abs(external_map_odom_trajectory.back().first - new_frame->stamp) < 1.0e-9) {
+        external_map_odom_trajectory.back().second = T_world_odom;
       } else {
-        record_pose(new_frame->stamp, T_odom_imu);
+        external_map_odom_trajectory.emplace_back(new_frame->stamp, T_world_odom);
       }
     }
   }

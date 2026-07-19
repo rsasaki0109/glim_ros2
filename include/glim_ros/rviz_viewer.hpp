@@ -96,7 +96,7 @@ private:
   std::unique_ptr<TrajectoryManager> trajectory;
   ExternalMapOdomSmoother external_map_odom_smoother;
   std::vector<std::pair<double, Eigen::Isometry3d>,
-    Eigen::aligned_allocator<std::pair<double, Eigen::Isometry3d>>> external_lidar_trajectory;
+    Eigen::aligned_allocator<std::pair<double, Eigen::Isometry3d>>> external_map_odom_trajectory;
 
   std::vector<gtsam_points::PointCloud::ConstPtr> submaps;
 
